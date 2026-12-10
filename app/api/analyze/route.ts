@@ -100,21 +100,32 @@ export async function POST(req: NextRequest) {
 
     // 有次数：走完整版
     if (membership && membership.credits > 0) {
-      await db
-        .prepare("UPDATE memberships SET credits = credits - 1, updated_at = ? WHERE id = ?")
-        .bind(now, membership.id)
-        .run();
-
       const analyzeMode = mode === "deep" ? "deep" : "basic";
       const startedAt = Date.now();
       const result = await analyzeContract(text, { mode: analyzeMode });
       const elapsedMs = Date.now() - startedAt;
       const risk = assessRisk(result);
 
+      // 报告生成后再扣次；并发请求由数据库判断是否还有可用次数。
+      const charged = await db
+        .prepare(
+          "UPDATE memberships SET credits = credits - 1, updated_at = ? " +
+          "WHERE id = ? AND active = 1 AND credits > 0 RETURNING credits"
+        )
+        .bind(Date.now(), membership.id)
+        .first<{ credits: number }>();
+
+      if (!charged) {
+        return NextResponse.json(
+          { error: "分析次数已变动，请刷新后查看剩余次数", code: "CREDITS_CHANGED" },
+          { status: 409 }
+        );
+      }
+
       return NextResponse.json({
         result,
         risk,
-        credits: membership.credits - 1,
+        credits: charged.credits,
         preview: false,
         meta: {
           mode: analyzeMode,
